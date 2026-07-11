@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	anytls_padding "anytls/proxy/padding"
@@ -31,6 +32,8 @@ import (
 type Client struct {
 	config        *ClientConfig
 	sessionClient *session.Client
+	dialerMu      sync.RWMutex
+	dialer        internet.Dialer
 }
 
 // NewClient creates a new anytls outbound handler.
@@ -46,7 +49,6 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	passwordHash := make([]byte, 32)
 	copy(passwordHash, hash[:])
 
-	serverAddr := fmt.Sprintf("%s:%d", config.Address, config.Port)
 	sni := config.Sni
 	if sni == "" {
 		sni = config.Address
@@ -63,17 +65,18 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	}
 
 	serverDest := xray_net.TCPDestination(xray_net.ParseAddress(config.Address), xray_net.Port(config.Port))
-	_ = serverAddr // kept for readability
 
+	client := &Client{config: config}
 	dialOut := anytls_util.DialOutFunc(func(ctx context.Context) (net.Conn, error) {
-		rawConn, err := internet.DialSystem(ctx, serverDest, nil)
+		client.dialerMu.RLock()
+		dialer := client.dialer
+		client.dialerMu.RUnlock()
+		if dialer == nil {
+			return nil, fmt.Errorf("anytls: outbound dialer is not initialized")
+		}
+		rawConn, err := dialer.Dial(ctx, serverDest)
 		if err != nil {
-			// Fallback: plain TCP dial
-			d := &net.Dialer{Timeout: 10 * time.Second}
-			rawConn, err = d.DialContext(ctx, "tcp", serverAddr)
-			if err != nil {
-				return nil, fmt.Errorf("anytls: failed to dial server: %w", err)
-			}
+			return nil, fmt.Errorf("anytls: failed to dial server: %w", err)
 		}
 
 		tlsConn := tls.Client(rawConn, tlsCfg)
@@ -109,14 +112,19 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		minIdle,
 	)
 
-	return &Client{
-		config:        config,
-		sessionClient: sessionClient,
-	}, nil
+	client.sessionClient = sessionClient
+	return client, nil
 }
 
 // Process implements proxy.Outbound.
-func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+	if dialer == nil {
+		return errors.New("anytls: outbound dialer is nil")
+	}
+	c.dialerMu.Lock()
+	c.dialer = dialer
+	c.dialerMu.Unlock()
+
 	outbounds := xray_session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
